@@ -13,10 +13,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU unit tests for GPTQ utilities."""
+"""CPU unit tests for GPTQ utilities and scale_algorithm wiring."""
 
+import copy
+from unittest.mock import create_autospec
+
+import pytest
 import torch
+from pydantic import ValidationError
 
+import modelopt.torch.quantization as mtq
+import modelopt.torch.quantization.model_calib as model_calib_module
+from modelopt.torch.quantization.config import (
+    GPTQCalibConfig,
+    LocalHessianCalibConfig,
+    MaxCalibConfig,
+    MseCalibConfig,
+)
+from modelopt.torch.quantization.model_calib import gptq
 from modelopt.torch.quantization.utils.calib_utils import update_hessian
 
 
@@ -117,3 +131,100 @@ def test_update_hessian_zero_token_input_noops():
     assert updated_hessian is hessian
     assert new_n_samples == n_samples
     torch.testing.assert_close(hessian, expected_hessian)
+
+
+class TestGPTQScaleAlgorithmConfig:
+    """Tests for GPTQCalibConfig.scale_algorithm validation and dump shape."""
+
+    def test_default_is_max(self):
+        cfg = GPTQCalibConfig()
+        assert isinstance(cfg.scale_algorithm, MaxCalibConfig)
+        assert cfg.scale_algorithm.method == "max"
+        assert cfg.model_dump()["scale_algorithm"] == {"method": "max"}
+
+    @pytest.mark.parametrize(
+        ("method", "config_type"),
+        [
+            ("max", MaxCalibConfig),
+            ("mse", MseCalibConfig),
+            ("local_hessian", LocalHessianCalibConfig),
+        ],
+    )
+    def test_accepted_scale_algorithms(self, method, config_type):
+        cfg = GPTQCalibConfig(scale_algorithm={"method": method})
+        assert isinstance(cfg.scale_algorithm, config_type)
+
+    def test_unsupported_scale_algorithm_rejected(self):
+        with pytest.raises(ValidationError):
+            GPTQCalibConfig(scale_algorithm={"method": "smoothquant"})
+
+    def test_scale_algorithm_preserves_sparse_options(self):
+        cfg = GPTQCalibConfig(scale_algorithm={"method": "mse", "fp8_scale_sweep": True})
+        assert cfg.model_dump()["scale_algorithm"] == {
+            "method": "mse",
+            "fp8_scale_sweep": True,
+        }
+
+
+class TestGPTQScaleAlgorithmDispatch:
+    """Verify gptq() routes scale setting through _run_weight_scale_calibration."""
+
+    @pytest.mark.parametrize(
+        ("scale_algorithm", "expected_calib", "expected_kwargs"),
+        [
+            (None, "max_calibrate", {}),
+            ({"method": "max"}, "max_calibrate", {}),
+            (
+                {"method": "mse", "fp8_scale_sweep": True},
+                "mse_calibrate",
+                {"fp8_scale_sweep": True},
+            ),
+            (
+                {"method": "local_hessian", "block_size": 8},
+                "local_hessian_calibrate",
+                {"block_size": 8},
+            ),
+        ],
+    )
+    def test_dispatches_scale_algorithm(
+        self, monkeypatch, scale_algorithm, expected_calib, expected_kwargs
+    ):
+        calibrate = create_autospec(getattr(model_calib_module, expected_calib))
+        monkeypatch.setattr(model_calib_module, expected_calib, calibrate)
+
+        # Skip the Hessian / weight-update path; this test only covers scale dispatch.
+        monkeypatch.setattr(model_calib_module, "is_quantized_linear", lambda _m: False)
+
+        model = torch.nn.Linear(4, 4)
+        gptq(model, forward_loop=lambda m: m(torch.randn(2, 4)), scale_algorithm=scale_algorithm)
+
+        calibrate.assert_called_once()
+        _, kwargs = calibrate.call_args
+        assert kwargs["forward_loop"] is not None
+        for key, value in expected_kwargs.items():
+            assert kwargs[key] == value
+
+
+def test_gptq_mse_scale_algorithm_smoke_cpu():
+    """End-to-end GPTQ with mse scale setting on a tiny Linear (no Hub weights)."""
+    torch.manual_seed(0)
+    dim = 32
+    model = torch.nn.Linear(dim, dim)
+    x = torch.randn(4, dim)
+    original_weight = model.weight.data.clone()
+
+    quant_cfg = copy.deepcopy(mtq.INT8_WEIGHT_ONLY_CFG)
+    quant_cfg["algorithm"] = {
+        "method": "gptq",
+        "block_size": 16,
+        "perc_damp": 0.1,
+        "scale_algorithm": {"method": "mse"},
+    }
+
+    mtq.quantize(model, quant_cfg, forward_loop=lambda m: m(x))
+
+    amax = model.weight_quantizer.amax
+    assert amax is not None
+    assert torch.all(amax > 0)
+    # GPTQ updates weights in place to compensate quantization error.
+    assert not torch.allclose(model.weight.data, original_weight)
