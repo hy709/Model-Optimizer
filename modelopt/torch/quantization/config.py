@@ -1210,6 +1210,9 @@ class SVDQuantConfig(QuantizeAlgorithmConfig):
     )
 
 
+_ScaleCalibConfig: TypeAlias = MaxCalibConfig | MseCalibConfig | LocalHessianCalibConfig
+
+
 class GPTQCalibConfig(QuantizeAlgorithmConfig):
     """The config for GPTQ quantization.
 
@@ -1217,6 +1220,9 @@ class GPTQCalibConfig(QuantizeAlgorithmConfig):
     to perform blockwise weight updates that compensate for rounding loss. Layers are quantized
     sequentially so that each layer's Hessian is computed from activations that already reflect
     the quantization of preceding layers.
+
+    Before the Hessian weight update, quantizer scales are set by ``scale_algorithm``
+    (``max`` by default; ``mse`` or ``local_hessian`` for weight-scale refinement).
 
     The default values are taken from the official GPTQ implementation:
     https://github.com/IST-DASLab/FP-Quant/blob/d2e3092f968262c4de5fb050e1aef568a280dadd/src/quantization/gptq.py#L35
@@ -1242,9 +1248,24 @@ class GPTQCalibConfig(QuantizeAlgorithmConfig):
         description="""When True, use a fused Triton kernel that combines quantization and
         per-column error propagation into one launch per GPTQ block.""",
     )
+    scale_algorithm: _ScaleCalibConfig = ModeloptField(
+        default={"method": "max"},
+        title="Scale calibration algorithm to run before GPTQ weight updates.",
+        description=(
+            "Algorithm that sets quantizer scales before the GPTQ Hessian weight update. "
+            "``max`` (default) preserves the historical GPTQ path. ``mse`` and "
+            "``local_hessian`` refine weight scales after a max pass (and still calibrate "
+            "activations via that max pass). Pass the chosen algorithm's own options "
+            "alongside ``method`` (for example "
+            "``{'method': 'mse', 'fp8_scale_sweep': True}``)."
+        ),
+        validate_default=True,
+    )
 
-
-_ScaleCalibConfig: TypeAlias = MaxCalibConfig | MseCalibConfig | LocalHessianCalibConfig
+    @field_serializer("scale_algorithm")
+    def _serialize_scale_algorithm(self, value: _ScaleCalibConfig):
+        """Preserve the sparse public dict shape accepted by this field."""
+        return {"method": value.method, **value.model_dump(exclude={"method"}, exclude_unset=True)}
 
 
 class NVFP4ActHeadroomCalibConfig(QuantizeAlgorithmConfig):

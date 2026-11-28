@@ -2258,6 +2258,7 @@ def gptq(
     perc_damp: float = 0.01,
     block_size: int = 128,
     fused: bool = False,
+    scale_algorithm: dict | ModeloptBaseConfig | None = None,
 ):
     """GPTQ quantization.
 
@@ -2274,7 +2275,8 @@ def gptq(
 
     Per-module steps:
 
-    1. ``max_calibrate`` to set amax values from the current activations.
+    1. Run ``scale_algorithm`` (default ``max``) to set quantizer scales. ``mse``
+       and ``local_hessian`` refine weight scales after a max pass.
     2. Promote eligible quantizers to ``StaticBlockScaleQuantizer`` (two-level scaling).
     3. Collect per-linear-layer Hessian matrices via forward hooks.
     4. Blockwise weight updates using the inverse Hessian to compensate for
@@ -2287,11 +2289,17 @@ def gptq(
         perc_damp: Percentage of avg Hessian diagonal for damping (default: 0.01).
         block_size: Block size for GPTQ weight update.
         fused: If True, use fused Triton kernel for NVFP4 static quantization.
+        scale_algorithm: Scale-setting algorithm config. Dict with ``method`` key
+            ``max`` (default), ``mse``, or ``local_hessian``, plus that method's
+            own options. Defaults to ``{"method": "max"}`` when ``None``.
     """
     total_start = time.time()
 
-    # TODO: Add support for other scale setting strateiges like weight-mse or local-hessian
-    max_calibrate(model, forward_loop=forward_loop)
+    # Default to max so direct gptq() callers keep the historical scale path;
+    # _run_weight_scale_calibration itself defaults to mse (used by LSQ).
+    _run_weight_scale_calibration(
+        model, forward_loop, scale_algorithm if scale_algorithm is not None else {"method": "max"}
+    )
 
     quantized_layers = [
         (n, m)
