@@ -13,6 +13,9 @@ Changelog
 
 *Quantization*
 
+- GPTQ calibration accepts ``scale_algorithm`` (``max`` / ``mse`` / ``local_hessian``) so weight
+  scales can be refined with MSE or local-Hessian search before the Hessian weight update. The
+  default remains ``max`` for backward compatibility.
 - Add composed Hugging Face AutoQuantize recipes that run fixed PTQ or weight AutoQuantize before
   a separate KV-cache AutoQuantize stage, with independent resumable checkpoints for the weight and
   KV searches. Uniform-weight plus layer-wise mixed-KV exports are marked unsupported for deployment
